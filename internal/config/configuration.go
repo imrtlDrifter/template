@@ -15,6 +15,7 @@ type Configuration struct {
 	LogLevel   string
 	PostgreSQL PostgreSQL
 	Server     Server
+	Kafka      Kafka
 	Positions  Positions
 }
 
@@ -37,6 +38,7 @@ type Telemetry struct {
 
 type Server struct {
 	Addr              string
+	GRPCAddr          string
 	ReadTimeout       time.Duration
 	ReadHeaderTimeout time.Duration
 	WriteTimeout      time.Duration
@@ -55,7 +57,7 @@ type PostgreSQL struct {
 }
 
 type Positions struct {
-	PushURL       string
+	PushAddr      string
 	CheckInterval time.Duration
 	StaleAfter    time.Duration
 	PushTimeout   time.Duration
@@ -64,12 +66,22 @@ type Positions struct {
 	BatchSize     int
 }
 
+type Kafka struct {
+	EventsTopic   string
+	CommandsTopic string
+	DLQTopic      string
+	ConsumerGroup string
+	Brokers       []string
+	Timeout       time.Duration
+}
+
 func Load() (*Configuration, error) {
 	loader := envLoader{}
 
 	cfg := &Configuration{
 		Server: Server{
 			Addr:              loader.string("HTTP_ADDR"),
+			GRPCAddr:          loader.string("GRPC_ADDR"),
 			ReadTimeout:       loader.duration("HTTP_READ_TIMEOUT"),
 			ReadHeaderTimeout: loader.duration("HTTP_READ_HEADER_TIMEOUT"),
 			WriteTimeout:      loader.duration("HTTP_WRITE_TIMEOUT"),
@@ -86,13 +98,21 @@ func Load() (*Configuration, error) {
 			QueryTimeout:    loader.duration("DATABASE_QUERY_TIMEOUT"),
 		},
 		Positions: Positions{
-			PushURL:       loader.string("PUSH_HTTP_URL"),
+			PushAddr:      loader.string("PUSH_GRPC_ADDR"),
 			CheckInterval: loader.duration("POSITION_CHECK_INTERVAL", "30s"),
 			StaleAfter:    loader.duration("POSITION_STALE_AFTER", "60s"),
 			PushTimeout:   loader.duration("PUSH_REQUEST_TIMEOUT", "1s"),
 			Workers:       loader.integer("POSITION_WORKERS", "4"),
 			QueueSize:     loader.integer("POSITION_QUEUE_SIZE", "100"),
 			BatchSize:     loader.integer("POSITION_SCAN_BATCH_SIZE", "100"),
+		},
+		Kafka: Kafka{
+			Brokers:       strings.Split(loader.string("BROKER_BROKERS"), ","),
+			EventsTopic:   loader.string("TRIP_EVENTS_TOPIC"),
+			CommandsTopic: loader.string("TRIP_COMMANDS_TOPIC"),
+			DLQTopic:      loader.string("TRIP_COMMANDS_DLQ_TOPIC"),
+			ConsumerGroup: loader.string("CONSUMER_GROUP"),
+			Timeout:       loader.duration("BROKER_REQUEST_TIMEOUT"),
 		},
 		LogLevel: strings.ToLower(loader.string("LOG_LEVEL")),
 		Telemetry: Telemetry{
@@ -153,6 +173,16 @@ func Load() (*Configuration, error) {
 	case "debug", "info", "warn", "error":
 	default:
 		return nil, fmt.Errorf("LOG_LEVEL must be one of debug, info, warn or error")
+	}
+
+	for i, broker := range cfg.Kafka.Brokers {
+		cfg.Kafka.Brokers[i] = strings.TrimSpace(broker)
+		if cfg.Kafka.Brokers[i] == "" {
+			return nil, fmt.Errorf("BROKER_BROKERS contains an empty address")
+		}
+	}
+	if cfg.Kafka.CommandsTopic == cfg.Kafka.DLQTopic || cfg.Kafka.EventsTopic == cfg.Kafka.CommandsTopic || cfg.Kafka.EventsTopic == cfg.Kafka.DLQTopic {
+		return nil, fmt.Errorf("Kafka topics must be distinct")
 	}
 
 	return cfg, nil
