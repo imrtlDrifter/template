@@ -6,6 +6,11 @@ import (
 	"github.com/google/uuid"
 )
 
+const (
+	latitudeRangeMessage  = "must be between -90 and 90"
+	longitudeRangeMessage = "must be between -180 and 180"
+)
+
 type Check func(*CreateTripCommand) (string, bool, error)
 
 func CheckUserID(c *CreateTripCommand) (string, bool, error) {
@@ -32,7 +37,7 @@ func CheckStartLatitude(c *CreateTripCommand) (string, bool, error) {
 	if c.StartPoint.Latitude < -90 || c.StartPoint.Latitude > 90 {
 		return "", false, &domainerrors.ValidationError{
 			Field:   "start_point.latitude",
-			Message: "must be between -90 and 90",
+			Message: latitudeRangeMessage,
 		}
 	}
 	return "", false, nil
@@ -42,7 +47,7 @@ func CheckStartLongitude(c *CreateTripCommand) (string, bool, error) {
 	if c.StartPoint.Longitude < -180 || c.StartPoint.Longitude > 180 {
 		return "", false, &domainerrors.ValidationError{
 			Field:   "start_point.longitude",
-			Message: "must be between -180 and 180",
+			Message: longitudeRangeMessage,
 		}
 	}
 	return "", false, nil
@@ -52,7 +57,7 @@ func CheckEndLatitude(c *CreateTripCommand) (string, bool, error) {
 	if c.EndPoint.Latitude < -90 || c.EndPoint.Latitude > 90 {
 		return "", false, &domainerrors.ValidationError{
 			Field:   "end_point.latitude",
-			Message: "must be between -90 and 90",
+			Message: latitudeRangeMessage,
 		}
 	}
 	return "", false, nil
@@ -62,7 +67,7 @@ func CheckEndLongitude(c *CreateTripCommand) (string, bool, error) {
 	if c.EndPoint.Longitude < -180 || c.EndPoint.Longitude > 180 {
 		return "", false, &domainerrors.ValidationError{
 			Field:   "end_point.longitude",
-			Message: "must be between -180 and 180",
+			Message: longitudeRangeMessage,
 		}
 	}
 	return "", false, nil

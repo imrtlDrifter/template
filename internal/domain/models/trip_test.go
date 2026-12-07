@@ -11,6 +11,8 @@ import (
 	"github.com/google/uuid"
 )
 
+const userIDField = "user_id"
+
 func TestCreateTripCommandValidate(t *testing.T) {
 	validCommand := models.CreateTripCommand{
 		UserID:   uuid.New(),
@@ -34,11 +36,11 @@ func TestCreateTripCommandValidate(t *testing.T) {
 		{name: "valid"},
 		{name: "empty user", change: func(command *models.CreateTripCommand) {
 			command.UserID = uuid.Nil
-		}, field: "user_id"},
+		}, field: userIDField},
 		{name: "first error wins", change: func(command *models.CreateTripCommand) {
 			command.UserID = uuid.Nil
 			command.Price = -1
-		}, field: "user_id"},
+		}, field: userIDField},
 		{name: "empty driver", change: func(command *models.CreateTripCommand) {
 			command.DriverID = uuid.Nil
 		}, field: "driver_id"},
