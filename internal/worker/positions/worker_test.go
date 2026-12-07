@@ -27,17 +27,26 @@ func TestPriorityQueue(t *testing.T) {
 	ctx := t.Context()
 	now := time.Now()
 	trips := makeTrips(now, 5)
-	q := newQueue(3, &testMetrics{})
+	ctrl := gomock.NewController(t)
+	metrics := &testMetrics{}
+	worker := newTestWorker(ctrl, nil, nil, metrics, 1, 3)
+	log := NewMockworkerLogger(ctrl)
+	log.EXPECT().WarnContext(gomock.Any(), errQueueFull, "position request dropped", "trip_id", trips[4].ID.String()).Times(2)
+	worker.log = log
+	q := worker.queue
 	for _, i := range []int{2, 4, 3} {
-		if result, evicted := q.enqueue(ctx, trips[i]); result != queued || evicted {
-			t.Fatalf("enqueue %d = %s, evicted = %v", i, result, evicted)
+		if worker.enqueue(ctx, trips[i]) {
+			t.Fatalf("unexpected overflow on enqueue %d", i)
 		}
 	}
-	if result, evicted := q.enqueue(ctx, trips[0]); result != queued || !evicted {
-		t.Fatalf("older trip = %s, evicted = %v", result, evicted)
+	if !worker.enqueue(ctx, trips[0]) {
+		t.Fatal("expected older trip to cause eviction")
 	}
-	if result, evicted := q.enqueue(ctx, trips[4]); result != dropped || evicted {
-		t.Fatalf("newest trip = %s, evicted = %v", result, evicted)
+	if !worker.enqueue(ctx, trips[4]) {
+		t.Fatal("expected newest trip to be rejected")
+	}
+	if metrics.checks[queued] != 4 || metrics.checks[dropped] != 2 || len(metrics.requests) != 0 {
+		t.Fatalf("checks = %v, requests = %v", metrics.checks, metrics.requests)
 	}
 	if !q.cancel(ctx, trips[2].ID) {
 		t.Fatal("queued trip was not canceled")
@@ -86,6 +95,11 @@ func TestScanBatches(t *testing.T) {
 			}
 			gomock.InOrder(calls...)
 			worker := newTestWorker(ctrl, repo, nil, metrics, 1, test.capacity)
+			if test.drops > 0 {
+				log := NewMockworkerLogger(ctrl)
+				log.EXPECT().WarnContext(gomock.Any(), errQueueFull, "position request dropped", "trip_id", trips[test.capacity].ID.String())
+				worker.log = log
+			}
 			worker.scanTick(t.Context(), now)
 			if !reflect.DeepEqual(metrics.rows, []int{test.rows}) || metrics.checks[queued] != test.queued || metrics.checks[dropped] != test.drops {
 				t.Fatalf("rows = %v, checks = %v", metrics.rows, metrics.checks)
@@ -151,7 +165,7 @@ func TestWorkerDeduplicatesCancelsAndDrains(t *testing.T) {
 		if len(started) != 1 || <-started != trips[3].ID {
 			t.Fatal("expected only the remaining queued trip to be sent")
 		}
-		if metrics.requests[failed] != 1 || metrics.requests[success] != 2 || metrics.requests[dropped] != 1 || metrics.active != 0 {
+		if metrics.requests[failed] != 1 || metrics.requests[success] != 2 || metrics.requests[cancelled] != 1 || metrics.requests[dropped] != 0 || metrics.active != 0 {
 			t.Fatalf("requests = %v, active = %d", metrics.requests, metrics.active)
 		}
 	})

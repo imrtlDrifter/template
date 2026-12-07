@@ -4,6 +4,7 @@ export GOTOOLCHAIN := auto
 
 BINARY_NAME := trip-service
 OUT_DIR := out
+GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
 OPENAPI_SPEC := contracts/openapi/trip-service.openapi.yaml
 OPENAPI_OUTPUT := internal/generated/api.gen.go
 
@@ -29,12 +30,12 @@ test-integration:
 
 lint:
 	mkdir -p $(OUT_DIR)
-	golangci-lint run
-	golangci-lint fmt --diff --diff-colored=false | tee $(OUT_DIR)/format.diff
+	$(GOLANGCI_LINT) run
+	$(GOLANGCI_LINT) fmt --diff --diff-colored=false | tee $(OUT_DIR)/format.diff
 	test ! -s $(OUT_DIR)/format.diff
 
 fmt:
-	golangci-lint fmt
+	$(GOLANGCI_LINT) fmt
 
 migrate:
 	$(ENV) go run ./cmd/migrator up

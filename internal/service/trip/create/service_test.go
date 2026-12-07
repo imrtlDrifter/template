@@ -19,9 +19,18 @@ import (
 )
 
 const (
-	stageFetch   = "fetch"
-	stageBusy    = "busy"
-	stageUnbound = "unbound"
+	stageBind     = "bind"
+	stageCleanup  = "cleanup"
+	stageCommit   = "commit"
+	stageConflict = "conflict"
+	stageHistory  = "history"
+	stageInsert   = "insert"
+	stageLookup   = "lookup"
+	stageReplay   = "replay"
+	stageReserve  = "reserve"
+	stageFetch    = "fetch"
+	stageBusy     = "busy"
+	stageUnbound  = "unbound"
 )
 
 type transactionContextKey struct{}
@@ -39,18 +48,18 @@ func TestTripServiceCreate(t *testing.T) {
 	tests := []createTest{
 		{name: "success"},
 		{name: "success with key", key: true},
-		{name: "replay", stage: "replay", key: true},
-		{name: "expired cleanup", stage: "cleanup", key: true, wantErr: storageErr, operation: "delete expired"},
-		{name: "reservation", stage: "reserve", key: true, wantErr: storageErr, operation: "reserve idempotency"},
-		{name: "record lookup", stage: "lookup", key: true, wantErr: storageErr, operation: "get idempotency key"},
-		{name: "different body", stage: "conflict", key: true, wantErr: domainerrors.ErrIdempotencyConflict},
+		{name: stageReplay, stage: stageReplay, key: true},
+		{name: "expired cleanup", stage: stageCleanup, key: true, wantErr: storageErr, operation: "delete expired"},
+		{name: "reservation", stage: stageReserve, key: true, wantErr: storageErr, operation: "reserve idempotency"},
+		{name: "record lookup", stage: stageLookup, key: true, wantErr: storageErr, operation: "get idempotency key"},
+		{name: "different body", stage: stageConflict, key: true, wantErr: domainerrors.ErrIdempotencyConflict},
 		{name: "unbound key", stage: stageUnbound, key: true, operation: "idempotency record has no trip"},
 		{name: "trip lookup", stage: stageFetch, key: true, wantErr: storageErr, operation: "get idempotent trip"},
-		{name: "insert", stage: "insert", wantErr: storageErr, operation: "create trip"},
+		{name: stageInsert, stage: stageInsert, wantErr: storageErr, operation: "create trip"},
 		{name: "busy driver", stage: stageBusy, wantErr: domainerrors.ErrDriverBusy},
-		{name: "history", stage: "history", wantErr: storageErr, operation: "create initial trip status history"},
-		{name: "bind", stage: "bind", key: true, wantErr: storageErr, operation: "bind idempotency key"},
-		{name: "commit", stage: "commit", wantErr: storageErr, operation: "create trip transaction"},
+		{name: stageHistory, stage: stageHistory, wantErr: storageErr, operation: "create initial trip status history"},
+		{name: stageBind, stage: stageBind, key: true, wantErr: storageErr, operation: "bind idempotency key"},
+		{name: stageCommit, stage: stageCommit, wantErr: storageErr, operation: "create trip transaction"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -74,13 +83,13 @@ func TestTripServiceCreate(t *testing.T) {
 			if test.key {
 				idempotencyKey = &key
 			}
-			replayed := test.stage == "replay" || test.stage == "lookup" || test.stage == "conflict" || test.stage == stageUnbound || test.stage == stageFetch
+			replayed := test.stage == stageReplay || test.stage == stageLookup || test.stage == stageConflict || test.stage == stageUnbound || test.stage == stageFetch
 			var stored *models.Trip
 			txManager.EXPECT().Do(ctx, gomock.Any()).DoAndReturn(func(_ context.Context, fn func(context.Context) error) error {
 				if callbackErr := fn(txCtx); callbackErr != nil {
 					return callbackErr
 				}
-				if test.stage == "commit" {
+				if test.stage == stageCommit {
 					return storageErr
 				}
 				return nil
@@ -91,7 +100,7 @@ func TestTripServiceCreate(t *testing.T) {
 			expectIdempotency(t, test, txCtx, storageErr, idempotencyRepository, hash, key, replayed)
 			if replayed {
 				expectReplay(test, txCtx, storageErr, repository, idempotencyRepository, req, hash, key, &stored)
-			} else if test.stage != "cleanup" && test.stage != "reserve" {
+			} else if test.stage != stageCleanup && test.stage != stageReserve {
 				expectInsert(t, test, txCtx, storageErr, repository, historyRepository, idempotencyRepository, req, key, &stored)
 			}
 			if test.stage == "" {
@@ -148,7 +157,7 @@ func TestTripServiceCreateBeforeTransaction(t *testing.T) {
 func expectIdempotency(t *testing.T, test createTest, txCtx context.Context, storageErr error, idempotencyRepository *MockidempotencyRepository, hash [32]byte, key uuid.UUID, replayed bool) {
 	if test.key {
 		var cleanupErr error
-		if test.stage == "cleanup" {
+		if test.stage == stageCleanup {
 			cleanupErr = storageErr
 		}
 		idempotencyRepository.EXPECT().DeleteExpired(txCtx).Return(cleanupErr)
@@ -157,7 +166,7 @@ func expectIdempotency(t *testing.T, test createTest, txCtx context.Context, sto
 				if until := time.Until(expiresAt); until < 24*time.Hour-time.Second || until > 24*time.Hour {
 					t.Fatalf("unexpected TTL: %s", until)
 				}
-				if test.stage == "reserve" {
+				if test.stage == stageReserve {
 					return false, storageErr
 				}
 				return !replayed, nil
@@ -169,18 +178,18 @@ func expectIdempotency(t *testing.T, test createTest, txCtx context.Context, sto
 func expectReplay(test createTest, txCtx context.Context, storageErr error, repository *MocktripRepository, idempotencyRepository *MockidempotencyRepository, req *models.CreateTripCommand, hash [32]byte, key uuid.UUID, stored **models.Trip) {
 	tripID := uuid.New()
 	record := &models.IdempotencyRecord{Key: key, RequestHash: hash[:], TripID: &tripID}
-	if test.stage == "conflict" {
+	if test.stage == stageConflict {
 		record.RequestHash = []byte("another request")
 	}
 	if test.stage == stageUnbound {
 		record.TripID = nil
 	}
 	var lookupErr error
-	if test.stage == "lookup" {
+	if test.stage == stageLookup {
 		lookupErr = storageErr
 	}
 	idempotencyRepository.EXPECT().Get(txCtx, key).Return(record, lookupErr)
-	if test.stage == "replay" || test.stage == stageFetch {
+	if test.stage == stageReplay || test.stage == stageFetch {
 		*stored = &models.Trip{ID: tripID, UserID: req.UserID, DriverID: req.DriverID, Status: models.TripStatusActive}
 		var fetchErr error
 		if test.stage == stageFetch {
@@ -196,17 +205,17 @@ func expectInsert(t *testing.T, test createTest, txCtx context.Context, storageE
 			t.Fatalf("unexpected new trip: %+v", trip)
 		}
 		*stored = trip
-		if test.stage == "insert" || test.stage == stageBusy {
+		if test.stage == stageInsert || test.stage == stageBusy {
 			return storageErr
 		}
 		return nil
 	})
-	if test.stage != "insert" && test.stage != stageBusy {
+	if test.stage != stageInsert && test.stage != stageBusy {
 		historyRepository.EXPECT().CreateStatusHistory(txCtx, gomock.Any()).DoAndReturn(func(_ context.Context, history *models.TripStatusHistory) error {
 			if history.TripID != (*stored).ID || history.FromStatus != nil || history.ToStatus != models.TripStatusActive {
 				t.Fatalf("unexpected history: %+v", history)
 			}
-			if test.stage == "history" {
+			if test.stage == stageHistory {
 				return storageErr
 			}
 			return nil
@@ -216,7 +225,7 @@ func expectInsert(t *testing.T, test createTest, txCtx context.Context, storageE
 				if tripID != (*stored).ID {
 					t.Fatal("key bound to another trip")
 				}
-				if test.stage == "bind" {
+				if test.stage == stageBind {
 					return storageErr
 				}
 				return nil

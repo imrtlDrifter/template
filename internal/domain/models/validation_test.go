@@ -12,7 +12,7 @@ import (
 const validDecision = "valid"
 
 func TestChainStopsOnError(t *testing.T) {
-	validationErr := &domainerrors.ValidationError{Field: "user_id", Message: "is required"}
+	validationErr := &domainerrors.ValidationError{Field: userIDField, Message: "is required"}
 	command := &models.CreateTripCommand{}
 	var calls []string
 

@@ -15,6 +15,12 @@ import (
 	"go.uber.org/mock/gomock"
 )
 
+const (
+	stageCommit    = "commit"
+	stageCompleted = "completed"
+	stageNotFound  = "not found"
+)
+
 func TestTripServiceFinish(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	repository := NewMocktripRepository(ctrl)
@@ -56,6 +62,8 @@ func TestTripServiceFinish(t *testing.T) {
 }
 
 func TestTripServiceFinishErrors(t *testing.T) {
+	const finishTransactionContext = "finish trip transaction"
+
 	storageErr := errors.New("storage unavailable")
 	notFoundErr := errors.New("missing row")
 	tests := []struct {
@@ -64,12 +72,12 @@ func TestTripServiceFinishErrors(t *testing.T) {
 		expectedErr error
 		context     string
 	}{
-		{name: "completed", stage: "completed", expectedErr: domainerrors.ErrTripCompleted, context: "finish trip transaction"},
-		{name: "not found", stage: "not found", expectedErr: domainerrors.ErrTripNotFound, context: "finish trip transaction"},
+		{name: stageCompleted, stage: stageCompleted, expectedErr: domainerrors.ErrTripCompleted, context: finishTransactionContext},
+		{name: stageNotFound, stage: stageNotFound, expectedErr: domainerrors.ErrTripNotFound, context: finishTransactionContext},
 		{name: "read failure", stage: "read", expectedErr: storageErr, context: "get trip for update"},
 		{name: "update failure", stage: "update", expectedErr: storageErr, context: "update completed trip"},
 		{name: "history failure", stage: "history", expectedErr: storageErr, context: "create completed trip status history"},
-		{name: "commit failure", stage: "commit", expectedErr: storageErr, context: "finish trip transaction"},
+		{name: "commit failure", stage: stageCommit, expectedErr: storageErr, context: finishTransactionContext},
 	}
 
 	for _, test := range tests {
@@ -87,17 +95,17 @@ func TestTripServiceFinishErrors(t *testing.T) {
 				if err := fn(ctx); err != nil {
 					return err
 				}
-				if test.stage == "commit" {
+				if test.stage == stageCommit {
 					return storageErr
 				}
 				return nil
 			})
 
 			switch test.stage {
-			case "completed":
+			case stageCompleted:
 				trip.Status = models.TripStatusCompleted
 				repository.EXPECT().GetByIDForUpdate(ctx, trip.ID).Return(trip, nil)
-			case "not found":
+			case stageNotFound:
 				repository.EXPECT().GetByIDForUpdate(ctx, trip.ID).Return(nil, notFoundErr)
 				repositoryErrors.EXPECT().IsNotFoundError(notFoundErr).Return(true)
 			case "read":
@@ -110,7 +118,7 @@ func TestTripServiceFinishErrors(t *testing.T) {
 				repository.EXPECT().GetByIDForUpdate(ctx, trip.ID).Return(trip, nil)
 				repository.EXPECT().Update(ctx, trip)
 				historyRepository.EXPECT().CreateStatusHistory(ctx, gomock.Any()).Return(storageErr)
-			case "commit":
+			case stageCommit:
 				repository.EXPECT().GetByIDForUpdate(ctx, trip.ID).Return(trip, nil)
 				repository.EXPECT().Update(ctx, trip)
 				historyRepository.EXPECT().CreateStatusHistory(ctx, gomock.Any())

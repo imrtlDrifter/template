@@ -16,6 +16,7 @@ const (
 	queued    = "queued"
 	duplicate = "duplicate"
 	dropped   = "dropped"
+	cancelled = "cancelled"
 	success   = "success"
 	failed    = "error"
 )
@@ -61,7 +62,7 @@ func (w *Worker) Run(scanCtx, workCtx context.Context) {
 
 func (w *Worker) Cancel(ctx context.Context, tripID uuid.UUID) {
 	if w.queue.cancel(ctx, tripID) {
-		w.metrics.PositionRequest(ctx, dropped)
+		w.metrics.PositionRequest(ctx, cancelled)
 	}
 }
 

@@ -20,6 +20,8 @@ import (
 	"go.uber.org/mock/gomock"
 )
 
+const invalidRequestCode = "invalid_request"
+
 func TestCreateTrip(t *testing.T) {
 	trip := &models.Trip{ID: uuid.New(), UserID: uuid.New(), DriverID: uuid.New(), Price: 100, Status: models.TripStatusActive, StartedAt: time.Now().UTC()}
 	body := `{"user_id":"` + trip.UserID.String() + `","driver_id":"` + trip.DriverID.String() + `","start_point":{"latitude":0,"longitude":0},"end_point":{"latitude":1,"longitude":2},"price":100}`
@@ -35,14 +37,14 @@ func TestCreateTrip(t *testing.T) {
 		{name: "created", body: body, status: http.StatusCreated, callService: true, created: true},
 		{name: "replayed", body: body, status: http.StatusOK, callService: true},
 		{name: "busy", body: body, serviceErr: domainerrors.ErrDriverBusy, status: http.StatusConflict, code: "driver_busy", callService: true},
-		{name: "validation", body: body, serviceErr: &domainerrors.ValidationError{Field: "price", Message: "invalid"}, status: http.StatusBadRequest, code: "invalid_request", callService: true},
+		{name: "validation", body: body, serviceErr: &domainerrors.ValidationError{Field: "price", Message: "invalid"}, status: http.StatusBadRequest, code: invalidRequestCode, callService: true},
 		{name: "internal", body: body, serviceErr: errors.New("secret database password"), status: http.StatusInternalServerError, code: "internal_error", callService: true},
-		{name: "empty", status: http.StatusBadRequest, code: "invalid_request"},
-		{name: "malformed", body: `{`, status: http.StatusBadRequest, code: "invalid_request"},
-		{name: "missing", body: `{}`, status: http.StatusBadRequest, code: "invalid_request"},
-		{name: "null", body: `null`, status: http.StatusBadRequest, code: "invalid_request"},
-		{name: "missing coordinate", body: strings.Replace(body, `"latitude":0,`, "", 1), status: http.StatusBadRequest, code: "invalid_request"},
-		{name: "null price", body: strings.Replace(body, `"price":100`, `"price":null`, 1), status: http.StatusBadRequest, code: "invalid_request"},
+		{name: "empty", status: http.StatusBadRequest, code: invalidRequestCode},
+		{name: "malformed", body: `{`, status: http.StatusBadRequest, code: invalidRequestCode},
+		{name: "missing", body: `{}`, status: http.StatusBadRequest, code: invalidRequestCode},
+		{name: "null", body: `null`, status: http.StatusBadRequest, code: invalidRequestCode},
+		{name: "missing coordinate", body: strings.Replace(body, `"latitude":0,`, "", 1), status: http.StatusBadRequest, code: invalidRequestCode},
+		{name: "null price", body: strings.Replace(body, `"price":100`, `"price":null`, 1), status: http.StatusBadRequest, code: invalidRequestCode},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

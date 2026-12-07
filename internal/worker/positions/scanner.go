@@ -58,15 +58,14 @@ func (w *Worker) scanTick(ctx context.Context, at time.Time) {
 }
 
 func (w *Worker) enqueue(ctx context.Context, trip models.StaleTrip) bool {
-	result, evicted := w.queue.enqueue(ctx, trip)
+	result, droppedID := w.queue.enqueue(ctx, trip)
 	w.metrics.StaleCheck(ctx, result)
-	if evicted {
+	if droppedID == nil {
+		return false
+	}
+	if result == queued {
 		w.metrics.StaleCheck(ctx, dropped)
 	}
-	if evicted || result == dropped {
-		w.metrics.PositionRequest(ctx, dropped)
-		w.log.WarnContext(ctx, errQueueFull, "position request dropped")
-		return true
-	}
-	return false
+	w.log.WarnContext(ctx, errQueueFull, "position request dropped", "trip_id", droppedID.String())
+	return true
 }

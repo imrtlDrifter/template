@@ -69,12 +69,12 @@ func newQueue(capacity int, metrics positionMetrics) *queue {
 	}
 }
 
-func (q *queue) enqueue(ctx context.Context, trip models.StaleTrip) (result string, evicted bool) {
+func (q *queue) enqueue(ctx context.Context, trip models.StaleTrip) (result string, droppedID *uuid.UUID) {
 	q.ready.L.Lock()
 	defer q.ready.L.Unlock()
 
 	if _, exists := q.byID[trip.ID]; exists {
-		return duplicate, false
+		return duplicate, nil
 	}
 
 	if len(q.tasks) == cap(q.tasks) {
@@ -86,10 +86,11 @@ func (q *queue) enqueue(ctx context.Context, trip models.StaleTrip) (result stri
 			}
 		}
 		if !trip.Since.Before(q.tasks[newest].trip.Since) {
-			return dropped, false
+			return dropped, &trip.ID
 		}
-		delete(q.byID, heap.Remove(&q.tasks, newest).(*task).trip.ID)
-		evicted = true
+		evicted := heap.Remove(&q.tasks, newest).(*task)
+		delete(q.byID, evicted.trip.ID)
+		droppedID = &evicted.trip.ID
 	}
 
 	t := &task{trip: trip, link: trace.SpanContextFromContext(ctx)}
@@ -97,7 +98,7 @@ func (q *queue) enqueue(ctx context.Context, trip models.StaleTrip) (result stri
 	q.byID[trip.ID] = t
 	q.metrics.QueueSize(ctx, len(q.tasks))
 	q.ready.Signal()
-	return queued, evicted
+	return queued, droppedID
 }
 
 func (q *queue) take(ctx context.Context) *task {
