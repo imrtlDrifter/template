@@ -3,7 +3,6 @@ package tripcommands
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -13,11 +12,10 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/twmb/franz-go/pkg/kgo"
-	"go.opentelemetry.io/otel/metric/noop"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
-	"go.opentelemetry.io/otel/trace"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 	"go.uber.org/mock/gomock"
 )
@@ -25,87 +23,113 @@ import (
 func TestHandleCommand(t *testing.T) {
 	const topic = "trip.commands.v1"
 	const dlq = "trip.commands.v1.dlq"
-	ctrl := gomock.NewController(t)
-	trips := NewMocktripCreator(ctrl)
-	writer := NewMockwriter(ctrl)
-	log := NewMockconsumerLogger(ctrl)
-	counter, err := noop.NewMeterProvider().Meter("test").Int64Counter("commands")
-	if err != nil {
-		t.Fatal(err)
+	commandID := uuid.MustParse("00000000-0000-4000-8000-000000000001")
+	input := &models.CreateTripCommand{
+		UserID:     uuid.MustParse("00000000-0000-4000-8000-000000000002"),
+		DriverID:   uuid.MustParse("00000000-0000-4000-8000-000000000003"),
+		StartPoint: models.Coordinates{Latitude: 59, Longitude: 30},
+		EndPoint:   models.Coordinates{Latitude: 60, Longitude: 31},
+		Price:      500,
 	}
+	const body = `{
+		"command_id": "00000000-0000-4000-8000-000000000001",
+		"user_id": "00000000-0000-4000-8000-000000000002",
+		"driver_id": "00000000-0000-4000-8000-000000000003",
+		"start_point": {"latitude": 59, "longitude": 30},
+		"end_point": {"latitude": 60, "longitude": 31},
+		"issued_at": "2026-01-01T12:00:00Z",
+		"price": 500
+	}`
+	unavailable := errors.New("broker unavailable")
+
+	tests := []struct {
+		wantErr   error
+		name      string
+		body      string
+		key       string
+		dlqReason string
+		created   bool
+	}{
+		{name: "creates trip", body: body, key: input.DriverID.String(), created: true},
+		{name: "acknowledges duplicate", body: body, key: input.DriverID.String()},
+		{name: "sends malformed JSON to DLQ", body: "{", key: input.DriverID.String(), dlqReason: "invalid_json"},
+		{name: "rejects a key that differs from driver ID", body: body, key: input.UserID.String(), dlqReason: "validation_error"},
+		{name: "returns DLQ write error", body: "{", key: input.DriverID.String(), dlqReason: "invalid_json", wantErr: unavailable},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			trips := NewMocktripCreator(ctrl)
+			writer := NewMockwriter(ctrl)
+			log := NewMockconsumerLogger(ctrl)
+			record := &kgo.Record{
+				Topic: topic, Key: []byte(tt.key), Value: []byte(tt.body), Partition: 2, Offset: 13,
+				Headers: []kgo.RecordHeader{{Key: "source", Value: []byte("producer")}},
+			}
+			switch {
+			case tt.dlqReason == "":
+				trips.EXPECT().CreateFromCommand(gomock.Any(), commandID, input).Return(tt.created, nil)
+			case tt.wantErr != nil:
+				writer.EXPECT().Write(gomock.Any(), gomock.Any()).Return(tt.wantErr)
+				log.EXPECT().ErrorContext(gomock.Any(), tt.wantErr, "command_dlq_publish_failed", "reason", tt.dlqReason, "partition", record.Partition, "offset", record.Offset)
+			default:
+				writer.EXPECT().Write(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, sent *kgo.Record) error {
+					checkDLQ(t, record, sent, dlq, tt.dlqReason)
+					return nil
+				})
+				log.EXPECT().ErrorContext(gomock.Any(), gomock.Any(), "command_sent_to_dlq", "reason", tt.dlqReason, "partition", record.Partition, "offset", record.Offset)
+			}
+			handler := NewHandler(trips, writer, tracenoop.NewTracerProvider().Tracer("test"), log, metricnoop.Int64Counter{}, dlq)
+			if err := handler.Handle(t.Context(), record); !errors.Is(err, tt.wantErr) {
+				t.Fatalf("Handle() error = %v, want %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestHandleContinuesProducerTrace(t *testing.T) {
 	recorder := tracetest.NewSpanRecorder()
 	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
-	ctx := t.Context()
-	t.Cleanup(func() { _ = provider.Shutdown(context.WithoutCancel(ctx)) })
+	t.Cleanup(func() { _ = provider.Shutdown(context.WithoutCancel(t.Context())) })
 	tracer := provider.Tracer("test")
-	publishCtx, parent := tracer.Start(ctx, "publish")
+	ctx, parent := tracer.Start(t.Context(), "publish")
 	parent.End()
 
-	input := &models.CreateTripCommand{DriverID: uuid.New(), UserID: uuid.New(), Price: 500}
-	cmd := command{CommandID: uuid.New(), IssuedAt: time.Now().UTC(), UserID: input.UserID, DriverID: input.DriverID, Price: input.Price}
-	body, err := json.Marshal(cmd)
-	if err != nil {
+	record := &kgo.Record{Topic: "trip.commands.v1", Value: []byte("{")}
+	propagation.TraceContext{}.Inject(ctx, kafka.Headers{Record: record})
+	ctrl := gomock.NewController(t)
+	writer := NewMockwriter(ctrl)
+	writer.EXPECT().Write(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, sent *kgo.Record) error {
+		if got, want := (kafka.Headers{Record: sent}).Get("traceparent"), (kafka.Headers{Record: record}).Get("traceparent"); got != want {
+			t.Fatalf("DLQ traceparent = %q, want %q", got, want)
+		}
+		return nil
+	})
+	log := NewMockconsumerLogger(ctrl)
+	log.EXPECT().ErrorContext(gomock.Any(), gomock.Any(), "command_sent_to_dlq", "reason", "invalid_json", "partition", int32(0), "offset", int64(0))
+	handler := NewHandler(NewMocktripCreator(ctrl), writer, tracer, log, metricnoop.Int64Counter{}, "trip.commands.v1.dlq")
+	if err := handler.Handle(t.Context(), record); err != nil {
 		t.Fatal(err)
 	}
-	record := &kgo.Record{Topic: topic, Key: []byte(input.DriverID.String()), Value: body, Partition: 2, Offset: 14}
-	propagation.TraceContext{}.Inject(publishCtx, kafka.Headers{Record: record})
-	broken := &kgo.Record{Topic: topic, Key: record.Key, Value: []byte("{"), Headers: record.Headers, Partition: 2, Offset: 13}
-
-	gomock.InOrder(
-		writer.EXPECT().Write(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, sent *kgo.Record) error {
-			checkDLQ(t, broken, sent, dlq)
-			return nil
-		}),
-		log.EXPECT().ErrorContext(gomock.Any(), gomock.Any(), "command_sent_to_dlq", "reason", "invalid_json", "partition", int32(2), "offset", int64(13)),
-		trips.EXPECT().CreateFromCommand(gomock.Any(), cmd.CommandID, input).DoAndReturn(func(ctx context.Context, _ uuid.UUID, _ *models.CreateTripCommand) (bool, error) {
-			if trace.SpanContextFromContext(ctx).TraceID() != parent.SpanContext().TraceID() {
-				t.Fatal("consumer did not continue the publish trace")
-			}
-			return true, nil
-		}),
-		trips.EXPECT().CreateFromCommand(gomock.Any(), cmd.CommandID, input).Return(false, nil),
-	)
-	handler := NewHandler(trips, writer, tracer, log, counter, dlq)
-	for _, record := range []*kgo.Record{broken, record, record} {
-		if err := handler.Handle(ctx, record); err != nil {
-			t.Fatal(err)
-		}
-	}
 	spans := recorder.Ended()
-	if len(spans) != 4 || spans[2].Parent().SpanID() != parent.SpanContext().SpanID() {
+	if len(spans) != 2 || !spans[1].Parent().Equal(parent.SpanContext().WithRemote(true)) {
 		t.Fatalf("unexpected consume spans: %v", spans)
 	}
 }
 
-func TestHandleCommandDLQFailure(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	writer := NewMockwriter(ctrl)
-	log := NewMockconsumerLogger(ctrl)
-	counter, err := noop.NewMeterProvider().Meter("test").Int64Counter("commands")
-	if err != nil {
-		t.Fatal(err)
-	}
-	unavailable := errors.New("broker unavailable")
-	writer.EXPECT().Write(gomock.Any(), gomock.Any()).Return(unavailable)
-	log.EXPECT().ErrorContext(gomock.Any(), unavailable, "command_dlq_publish_failed", "reason", "invalid_json", "partition", int32(0), "offset", int64(0))
-	handler := NewHandler(nil, writer, tracenoop.NewTracerProvider().Tracer("test"), log, counter, "trip.commands.v1.dlq")
-	if err := handler.Handle(t.Context(), &kgo.Record{Value: []byte("{")}); !errors.Is(err, unavailable) {
-		t.Fatalf("DLQ write result = %v", err)
-	}
-}
-
-func checkDLQ(t *testing.T, original, sent *kgo.Record, topic string) {
+func checkDLQ(t *testing.T, original, sent *kgo.Record, topic, reason string) {
 	t.Helper()
-	headers := kafka.Headers{Record: sent}
 	if sent.Topic != topic || !bytes.Equal(sent.Key, original.Key) || !bytes.Equal(sent.Value, original.Value) {
-		t.Fatalf("broken message was modified: %v", sent)
+		t.Fatalf("unexpected DLQ record: %v", sent)
 	}
-	for key, value := range map[string]string{
-		"dlq.reason": "invalid_json", "dlq.original_topic": original.Topic, "dlq.original_partition": "2", "dlq.original_offset": "13",
-		"traceparent": kafka.Headers{Record: original}.Get("traceparent"),
+	headers := kafka.Headers{Record: sent}
+	for key, want := range map[string]string{
+		"dlq.reason": reason, "dlq.original_topic": original.Topic,
+		"dlq.original_partition": "2", "dlq.original_offset": "13", "source": "producer",
 	} {
-		if headers.Get(key) != value {
-			t.Fatalf("%s = %q, want %q", key, headers.Get(key), value)
+		if got := headers.Get(key); got != want {
+			t.Errorf("%s = %q, want %q", key, got, want)
 		}
 	}
 	if _, err := time.Parse(time.RFC3339Nano, headers.Get("dlq.occurred_at")); err != nil || headers.Get("dlq.error") == "" {
