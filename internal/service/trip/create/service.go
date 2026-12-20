@@ -36,19 +36,9 @@ func NewTripService(tripRepo tripRepository, statusHistoryRepo statusHistoryRepo
 }
 
 func (s *TripService) Create(ctx context.Context, req *models.CreateTripCommand, idempotencyKey *uuid.UUID) (*models.Trip, bool, error) {
-	if err := req.Validate(); err != nil {
+	trip, err := newTrip(req)
+	if err != nil {
 		return nil, false, err
-	}
-
-	trip := &models.Trip{
-		ID:         uuid.New(),
-		UserID:     req.UserID,
-		DriverID:   req.DriverID,
-		StartPoint: req.StartPoint,
-		EndPoint:   req.EndPoint,
-		Price:      req.Price,
-		Status:     models.TripStatusActive,
-		StartedAt:  time.Now().UTC(),
 	}
 
 	requestHash, hashErr := createRequestHash(req)
@@ -91,16 +81,8 @@ func (s *TripService) Create(ctx context.Context, req *models.CreateTripCommand,
 			}
 		}
 
-		if err := s.tripRepo.Create(ctx, trip); err != nil {
-			return fmt.Errorf("create trip: %w", err)
-		}
-
-		history := &models.TripStatusHistory{
-			TripID:   trip.ID,
-			ToStatus: models.TripStatusActive,
-		}
-		if err := s.statusHistoryRepo.CreateStatusHistory(ctx, history); err != nil {
-			return fmt.Errorf("create initial trip status history: %w", err)
+		if err := s.save(ctx, trip); err != nil {
+			return err
 		}
 
 		if idempotencyKey != nil {
@@ -113,17 +95,52 @@ func (s *TripService) Create(ctx context.Context, req *models.CreateTripCommand,
 		return nil
 	})
 	if transactionErr != nil {
-		if s.repositoryErrors.IsDriverBusyError(transactionErr) {
-			return nil, false, domainerrors.ErrDriverBusy
-		}
-
-		return nil, false, fmt.Errorf("create trip transaction: %w", transactionErr)
+		return nil, false, s.transactionError(transactionErr)
 	}
 
 	if created {
 		s.events.Created(ctx, trip)
 	}
 	return trip, created, nil
+}
+
+func newTrip(req *models.CreateTripCommand) (*models.Trip, error) {
+	if err := req.Validate(); err != nil {
+		return nil, err
+	}
+
+	return &models.Trip{
+		ID:         uuid.New(),
+		UserID:     req.UserID,
+		DriverID:   req.DriverID,
+		StartPoint: req.StartPoint,
+		EndPoint:   req.EndPoint,
+		Price:      req.Price,
+		Status:     models.TripStatusActive,
+		StartedAt:  time.Now().UTC(),
+	}, nil
+}
+
+func (s *TripService) save(ctx context.Context, trip *models.Trip) error {
+	if err := s.tripRepo.Create(ctx, trip); err != nil {
+		return fmt.Errorf("create trip: %w", err)
+	}
+
+	history := &models.TripStatusHistory{
+		TripID:   trip.ID,
+		ToStatus: models.TripStatusActive,
+	}
+	if err := s.statusHistoryRepo.CreateStatusHistory(ctx, history); err != nil {
+		return fmt.Errorf("create initial trip status history: %w", err)
+	}
+	return nil
+}
+
+func (s *TripService) transactionError(err error) error {
+	if s.repositoryErrors.IsDriverBusyError(err) {
+		return domainerrors.ErrDriverBusy
+	}
+	return fmt.Errorf("create trip transaction: %w", err)
 }
 
 func createRequestHash(req *models.CreateTripCommand) ([]byte, error) {

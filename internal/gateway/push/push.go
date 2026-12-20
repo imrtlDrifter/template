@@ -1,120 +1,72 @@
 package push
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
-	"net/http"
-	"net/url"
 	"time"
 
 	"github.com/imrtlDrifter/template/internal/domain/models"
+	pushv1 "github.com/imrtlDrifter/template/internal/generated/push/v1"
+	"github.com/imrtlDrifter/template/internal/infra/telemetry/tracing"
 
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
+	otelcodes "go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
-)
-
-var (
-	ErrTransport = errors.New("push transport error")
-	ErrClient    = errors.New("push client error")
-	ErrServer    = errors.New("push server error")
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 type Gateway struct {
-	client     *http.Client
-	tracer     trace.Tracer
-	propagator propagation.TextMapPropagator
-	endpoint   string
+	conn     *grpc.ClientConn
+	client   pushv1.PushServiceClient
+	tracer   trace.Tracer
+	duration metric.Float64Histogram
+	timeout  time.Duration
 }
 
-type request struct {
-	Data        map[string]string `json:"data"`
-	RequestID   string            `json:"request_id"`
-	Kind        string            `json:"kind"`
-	RecipientID uuid.UUID         `json:"recipient_id"`
-}
-
-func NewGateway(baseURL string, timeout time.Duration, tracer trace.Tracer, propagator propagation.TextMapPropagator) (*Gateway, error) {
-	parsed, err := url.Parse(baseURL)
-	if err != nil || parsed.Host == "" || parsed.User != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return nil, errors.New("PUSH_HTTP_URL must be an HTTP URL without credentials, query or fragment")
+func NewGateway(addr string, timeout time.Duration, tracer trace.Tracer, duration metric.Float64Histogram) (*Gateway, error) {
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return nil, fmt.Errorf("create push gRPC client: %w", err)
 	}
-
-	client := &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			Proxy:               http.ProxyFromEnvironment,
-			IdleConnTimeout:     90 * time.Second,
-			MaxIdleConnsPerHost: 10,
-		},
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
-	return &Gateway{
-		endpoint:   parsed.JoinPath("api/v1/push").String(),
-		client:     client,
-		tracer:     tracer,
-		propagator: propagator,
-	}, nil
+	return &Gateway{conn: conn, client: pushv1.NewPushServiceClient(conn), tracer: tracer, duration: duration, timeout: timeout}, nil
 }
 
 func (g *Gateway) RequestPosition(ctx context.Context, trip models.StaleTrip) error {
-	ctx, span := g.tracer.Start(ctx, "push.request_position", trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(attribute.String("http.request.method", http.MethodPost)))
+	const method = pushv1.PushService_SendPush_FullMethodName
+	ctx, cancel := context.WithTimeout(ctx, g.timeout)
+	defer cancel()
+	ctx, span := g.tracer.Start(ctx, method, trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(attribute.String("rpc.system", "grpc"), attribute.String("rpc.method", method)))
 	defer span.End()
 
-	if err := g.send(ctx, trip, span); err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, "push request failed")
-		return err
+	md, _ := metadata.FromOutgoingContext(ctx)
+	if md == nil {
+		md = metadata.MD{}
 	}
-	return nil
-}
-
-func (g *Gateway) send(ctx context.Context, trip models.StaleTrip, span trace.Span) error {
-	requestID := uuid.NewString()
-	body, err := json.Marshal(request{
-		RequestID:   requestID,
-		RecipientID: trip.DriverID,
-		Kind:        "REQUEST_POSITION",
-		Data:        map[string]string{"trip_id": trip.ID.String()},
+	propagation.TraceContext{}.Inject(ctx, tracing.MetadataCarrier(md))
+	ctx = metadata.NewOutgoingContext(ctx, md)
+	start := time.Now()
+	_, err := g.client.SendPush(ctx, &pushv1.SendPushRequest{
+		RequestId: uuid.NewString(), RecipientId: trip.DriverID.String(),
+		Kind: pushv1.PushKind_PUSH_KIND_REQUEST_POSITION,
+		Data: map[string]string{"trip_id": trip.ID.String()},
 	})
+	code := status.Code(err)
+	codeAttr := attribute.Int64("rpc.grpc.status_code", int64(code))
+	g.duration.Record(ctx, time.Since(start).Seconds(), metric.WithAttributes(attribute.String("rpc.method", method), codeAttr))
+	span.SetAttributes(codeAttr)
 	if err != nil {
-		return fmt.Errorf("encode push request: %w", err)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.endpoint, bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("create push request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Request-Id", requestID)
-	g.propagator.Inject(ctx, propagation.HeaderCarrier(req.Header))
-
-	resp, err := g.client.Do(req)
-	if err != nil {
-		return fmt.Errorf("%w: %w", ErrTransport, err)
-	}
-	defer resp.Body.Close()
-	span.SetAttributes(attribute.Int("http.response.status_code", resp.StatusCode))
-	_, readErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-
-	switch {
-	case resp.StatusCode >= 500:
-		return fmt.Errorf("%w: HTTP %d", ErrServer, resp.StatusCode)
-	case resp.StatusCode >= 400:
-		return fmt.Errorf("%w: HTTP %d", ErrClient, resp.StatusCode)
-	case resp.StatusCode != http.StatusAccepted:
-		return fmt.Errorf("unexpected push response: HTTP %d", resp.StatusCode)
-	case readErr != nil:
-		return fmt.Errorf("%w: read response: %w", ErrTransport, readErr)
+		span.SetStatus(otelcodes.Error, code.String())
+		return fmt.Errorf("send push: %s", code)
 	}
 	return nil
 }
 
-func (g *Gateway) Close() {
-	g.client.CloseIdleConnections()
+func (g *Gateway) Close() error {
+	return g.conn.Close()
 }
