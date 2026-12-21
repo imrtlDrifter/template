@@ -17,6 +17,9 @@ type Configuration struct {
 	Server     Server
 	Kafka      Kafka
 	Positions  Positions
+	Push       PushProtection
+	Retry      Retry
+	Cache      Cache
 }
 
 type Telemetry struct {
@@ -106,6 +109,25 @@ func Load() (*Configuration, error) {
 			QueueSize:     loader.integer("POSITION_QUEUE_SIZE", "100"),
 			BatchSize:     loader.integer("POSITION_SCAN_BATCH_SIZE", "100"),
 		},
+		Retry: Retry{
+			MaxAttempts: loader.integer("PUSH_RETRY_MAX_ATTEMPTS", "3"),
+			Initial:     loader.duration("PUSH_BACKOFF_INITIAL", "100ms"),
+			Max:         loader.duration("PUSH_BACKOFF_MAX", "2s"),
+			Multiplier:  loader.decimal("PUSH_BACKOFF_MULTIPLIER", "2.0", 1, math.MaxFloat64),
+			Jitter:      loader.decimal("PUSH_BACKOFF_JITTER", "0.2", 0, 1),
+		},
+		Push: PushProtection{
+			RateRPS:          loader.decimal("PUSH_RATE_LIMIT_RPS", "20", 0, math.MaxFloat64),
+			RateBurst:        loader.integer("PUSH_RATE_LIMIT_BURST", "40"),
+			CircuitFailures:  loader.integer("PUSH_BREAKER_FAILURE_THRESHOLD", "5"),
+			CircuitOpenFor:   loader.duration("PUSH_BREAKER_OPEN_TIMEOUT", "5s"),
+			CircuitSuccesses: loader.integer("PUSH_BREAKER_SUCCESS_THRESHOLD", "2"),
+		},
+		Cache: Cache{
+			TTL:        loader.duration("CACHE_TTL", "30s"),
+			MaxEntries: loader.integer("CACHE_MAX_ENTRIES", "10000"),
+			Shards:     loader.integer("CACHE_SHARDS", "16"),
+		},
 		Kafka: Kafka{
 			Brokers:       strings.Split(loader.string("BROKER_BROKERS"), ","),
 			EventsTopic:   loader.string("TRIP_EVENTS_TOPIC"),
@@ -150,6 +172,12 @@ func Load() (*Configuration, error) {
 		{name: "POSITION_WORKERS", value: cfg.Positions.Workers},
 		{name: "POSITION_QUEUE_SIZE", value: cfg.Positions.QueueSize},
 		{name: "POSITION_SCAN_BATCH_SIZE", value: cfg.Positions.BatchSize},
+		{name: "PUSH_RETRY_MAX_ATTEMPTS", value: cfg.Retry.MaxAttempts},
+		{name: "PUSH_RATE_LIMIT_BURST", value: cfg.Push.RateBurst},
+		{name: "PUSH_BREAKER_FAILURE_THRESHOLD", value: cfg.Push.CircuitFailures},
+		{name: "PUSH_BREAKER_SUCCESS_THRESHOLD", value: cfg.Push.CircuitSuccesses},
+		{name: "CACHE_MAX_ENTRIES", value: cfg.Cache.MaxEntries},
+		{name: "CACHE_SHARDS", value: cfg.Cache.Shards},
 	} {
 		if setting.value <= 0 {
 			return nil, fmt.Errorf("%s must be positive", setting.name)
@@ -181,6 +209,16 @@ func Load() (*Configuration, error) {
 			return nil, fmt.Errorf("BROKER_BROKERS contains an empty address")
 		}
 	}
+	if cfg.Retry.Initial > cfg.Retry.Max {
+		return nil, fmt.Errorf("PUSH_BACKOFF_INITIAL must not exceed PUSH_BACKOFF_MAX")
+	}
+	if cfg.Push.RateRPS <= 0 {
+		return nil, fmt.Errorf("PUSH_RATE_LIMIT_RPS must be positive")
+	}
+	if cfg.Cache.Shards > cfg.Cache.MaxEntries {
+		return nil, fmt.Errorf("CACHE_SHARDS must not exceed CACHE_MAX_ENTRIES")
+	}
+
 	if cfg.Kafka.CommandsTopic == cfg.Kafka.DLQTopic || cfg.Kafka.EventsTopic == cfg.Kafka.CommandsTopic || cfg.Kafka.EventsTopic == cfg.Kafka.DLQTopic {
 		return nil, fmt.Errorf("Kafka topics must be distinct")
 	}

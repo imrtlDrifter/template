@@ -70,7 +70,7 @@ func TestCreatePosition(t *testing.T) {
 					repo.EXPECT().CreatePosition(txCtx, point).Return(nil),
 					repo.EXPECT().UpdateLastPositionAt(txCtx, point.TripID, at).Return(nil),
 					queue.EXPECT().Cancel(ctx, point.TripID),
-					events.EXPECT().PositionSaved(ctx),
+					events.EXPECT().PositionSaved(ctx, point.TripID),
 				)
 			}
 			if err := service.Create(ctx, point); !errors.Is(err, test.wantErr) {

@@ -16,6 +16,7 @@ func (c *Container) Run(ctx context.Context) error {
 	defer stopWork()
 
 	var workers sync.WaitGroup
+	workers.Go(func() { c.tripCache.Run(intakeCtx) })
 	workers.Go(func() { c.positions.Run(intakeCtx, workCtx) })
 	workers.Go(func() { c.consumer.Run(intakeCtx, workCtx) })
 

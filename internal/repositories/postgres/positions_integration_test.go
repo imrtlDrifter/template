@@ -156,6 +156,6 @@ type positionEffects struct {
 	canceled int
 }
 
-func (e *positionEffects) PositionSaved(context.Context) { e.saved++ }
+func (e *positionEffects) PositionSaved(context.Context, uuid.UUID) { e.saved++ }
 
 func (e *positionEffects) Cancel(context.Context, uuid.UUID) { e.canceled++ }

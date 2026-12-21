@@ -20,6 +20,8 @@ import (
 	"go.uber.org/mock/gomock"
 )
 
+const invalidJSONReason = "invalid_json"
+
 func TestHandleCommand(t *testing.T) {
 	const topic = "trip.commands.v1"
 	const dlq = "trip.commands.v1.dlq"
@@ -52,9 +54,9 @@ func TestHandleCommand(t *testing.T) {
 	}{
 		{name: "creates trip", body: body, key: input.DriverID.String(), created: true},
 		{name: "acknowledges duplicate", body: body, key: input.DriverID.String()},
-		{name: "sends malformed JSON to DLQ", body: "{", key: input.DriverID.String(), dlqReason: "invalid_json"},
+		{name: "sends malformed JSON to DLQ", body: "{", key: input.DriverID.String(), dlqReason: invalidJSONReason},
 		{name: "rejects a key that differs from driver ID", body: body, key: input.UserID.String(), dlqReason: "validation_error"},
-		{name: "returns DLQ write error", body: "{", key: input.DriverID.String(), dlqReason: "invalid_json", wantErr: unavailable},
+		{name: "returns DLQ write error", body: "{", key: input.DriverID.String(), dlqReason: invalidJSONReason, wantErr: unavailable},
 	}
 
 	for _, tt := range tests {
@@ -107,7 +109,7 @@ func TestHandleContinuesProducerTrace(t *testing.T) {
 		return nil
 	})
 	log := NewMockconsumerLogger(ctrl)
-	log.EXPECT().ErrorContext(gomock.Any(), gomock.Any(), "command_sent_to_dlq", "reason", "invalid_json", "partition", int32(0), "offset", int64(0))
+	log.EXPECT().ErrorContext(gomock.Any(), gomock.Any(), "command_sent_to_dlq", "reason", invalidJSONReason, "partition", int32(0), "offset", int64(0))
 	handler := NewHandler(NewMocktripCreator(ctrl), writer, tracer, log, metricnoop.Int64Counter{}, "trip.commands.v1.dlq")
 	if err := handler.Handle(t.Context(), record); err != nil {
 		t.Fatal(err)

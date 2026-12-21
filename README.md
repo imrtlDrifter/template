@@ -102,10 +102,8 @@ PostgreSQL → сканер → приоритетная очередь → во
 | `POSITION_QUEUE_SIZE` | `100` | Вместимость очереди |
 | `POSITION_SCAN_BATCH_SIZE` | `100` | Размер батча |
 | `PUSH_GRPC_ADDR` | `localhost:9095` | Адрес gRPC Push Service из `.env` |
-| `PUSH_REQUEST_TIMEOUT` | `1s` | Таймаут RPC в Push Service |
+| `PUSH_REQUEST_TIMEOUT` | `1s` | Бюджет задачи запроса координаты |
 | `SHUTDOWN_TIMEOUT` | `10s` | Общий бюджет остановки |
-
-Push-гейтвей использует одно gRPC-соединение и `context.WithTimeout` на каждый вызов. Коды `UNAVAILABLE`, `DEADLINE_EXCEEDED` и `RESOURCE_EXHAUSTED` видны в логах воркера и в `rpc.client.duration`.
 
 При остановке HTTP и gRPC завершают текущие запросы, а consumer перестаёт брать новые команды и заканчивает начатые. Сканер прекращает обход, воркеры разбирают очередь. Соединения закрываются после остановки компонентов в пределах общего бюджета `SHUTDOWN_TIMEOUT`.
 
@@ -145,6 +143,43 @@ gRPC передаёт W3C TraceContext через метаданные. Спан
 
 Положите в Console валидную команду, её копию с тем же `command_id`, затем битый JSON и ещё одну валидную команду с другим водителем. Ключ задавайте как обычную строку с UUID водителя. В БД появятся две поездки, в DLQ будет битое сообщение. После обработки `rpk group describe trip-service` покажет нулевой лаг.
 
+## Устойчивость
+
+| Переменная | По умолчанию | Назначение |
+|---|---|---|
+| `PUSH_RETRY_MAX_ATTEMPTS` | `3` | Максимум попыток, включая первую |
+| `PUSH_BACKOFF_INITIAL` | `100ms` | Задержка перед первым повтором |
+| `PUSH_BACKOFF_MAX` | `2s` | Потолок задержки |
+| `PUSH_BACKOFF_MULTIPLIER` | `2.0` | Множитель задержки между повторами |
+| `PUSH_BACKOFF_JITTER` | `0.2` | Случайное отклонение до 20% от рассчитанной задержки |
+| `PUSH_RATE_LIMIT_RPS` | `20` | Скорость пополнения token bucket |
+| `PUSH_RATE_LIMIT_BURST` | `40` | Вместимость token bucket |
+| `PUSH_BREAKER_FAILURE_THRESHOLD` | `5` | Число последовательных временных ошибок для открытия |
+| `PUSH_BREAKER_OPEN_TIMEOUT` | `5s` | Пауза до первой пробной попытки |
+| `PUSH_BREAKER_SUCCESS_THRESHOLD` | `2` | Число успешных проб для закрытия |
+
+Push и Kafka используют одну формулу backoff. Для Push повторяются `UNAVAILABLE`, `DEADLINE_EXCEEDED` и `RESOURCE_EXHAUSTED`. Ошибки запроса вроде `INVALID_ARGUMENT` требуют исправить входные данные. Если Push возвращает `retry-after` в gRPC metadata, для `RESOURCE_EXHAUSTED` берётся указанная задержка в секундах или HTTP-дата. Все попытки используют один `request_id`. Бюджет `PUSH_REQUEST_TIMEOUT` включает перепроверку поездки, RPC и паузы. Если на следующую паузу бюджета уже нет, задача завершается с последней ошибкой.
+
+Kafka повторяет временные ошибки публикации через franz-go. Настройки backoff и числа попыток общие с Push, а общий дедлайн публикации задаёт `BROKER_REQUEST_TIMEOUT`. Идемпотентность продюсера действует в пределах отправки одной записи. При истечении дедлайна результат может быть неизвестен, если брокер успел принять запись.
+
+Перед каждой попыткой Push воркер берёт токен из общего bucket. При пустом bucket вызов отклоняется сразу, чтобы воркер освободился для следующей задачи. Решения видны в `tripgo.ratelimit.decisions{result}` с `allowed` и `rejected`. Следующий проход сканера снова подбирает поездку, если она ещё требует координат.
+
+В состоянии `open` circuit breaker отклоняет вызов до обращения к сети. После паузы он пропускает по одной пробе одновременно. Временная ошибка пробы открывает breaker заново. Переходы считаются в `tripgo.circuitbreaker.transitions{state}` с `open`, `half_open` и `closed`. Длительность реальных RPC и их статусы видны в `rpc.client.duration`, а итог задачи — в `tripgo.position_requests{result}`.
+
+## Кеш поездок
+
+| Переменная | По умолчанию | Назначение |
+|---|---|---|
+| `CACHE_TTL` | `30s` | Срок жизни записи с момента загрузки |
+| `CACHE_MAX_ENTRIES` | `10000` | Суммарная ёмкость кеша |
+| `CACHE_SHARDS` | `16` | Количество шардов |
+
+HTTP и gRPC используют один кеш для чтения поездок по ID. В каждом шарде свой мьютекс и список LRU, общая ёмкость поделена между шардами. При промахе один запрос читает PostgreSQL, остальные запросы этого ID ждут его результат. Просроченные записи удаляются при чтении и фоновым обходом раз в `CACHE_TTL`.
+
+После коммита кеш инвалидируется при создании поездки, в том числе из Kafka, завершении и сохранении координаты. Запрос к БД, начатый до инвалидации, не может положить старый результат обратно в кеш. Кеш живёт в памяти процесса, поэтому инвалидация действует в пределах одной реплики, а на других репликах срок устаревания ограничен TTL.
+
+Метрики кеша включают `tripgo.cache.requests{result}` с `hit` и `miss`, `tripgo.cache.size` и `tripgo.cache.evictions{reason}` с `expired`, `capacity` и `invalidated`.
+
 ## Проверки
 
 ```bash
@@ -171,7 +206,7 @@ make build
 
 Настройки: `OTEL_SERVICE_NAME`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_PROTOCOL` (`http/protobuf` или `grpc`), `OTEL_TRACES_SAMPLER`, `OTEL_RESOURCE_ATTRIBUTES`. Пустой endpoint отключает экспорт. Недоступный коллектор не блокирует HTTP.
 
-Метрики: `http.server.request.duration`, `http.server.active_requests`, `db.client.operation.duration`, `tripgo.trips.created`, `tripgo.trips.completed`, `tripgo.trips.active`. Gauge активных поездок читает текущее состояние PostgreSQL и не сбрасывается при перезапуске. В `http.route` используется шаблон с `:tripId`, чтобы число временных рядов не росло с количеством поездок.
+Метрики кеша включают `http.server.request.duration`, `http.server.active_requests`, `db.client.operation.duration`, `tripgo.trips.created`, `tripgo.trips.completed`, `tripgo.trips.active`. Gauge активных поездок читает текущее состояние PostgreSQL и не сбрасывается при перезапуске. В `http.route` используется шаблон с `:tripId`, чтобы число временных рядов не росло с количеством поездок.
 
 Метрики gRPC и Kafka
 
