@@ -33,6 +33,6 @@ type (
 	}
 
 	positionEvents interface {
-		PositionSaved(ctx context.Context)
+		PositionSaved(ctx context.Context, tripID uuid.UUID)
 	}
 )

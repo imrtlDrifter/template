@@ -1,11 +1,14 @@
 package kafka
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/imrtlDrifter/template/internal/config"
+	"github.com/imrtlDrifter/template/internal/infra/resilience"
 
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -24,9 +27,13 @@ type Client struct {
 	cfg      config.Kafka
 }
 
-func NewClient(cfg config.Kafka, tracer trace.Tracer, duration metric.Float64Histogram) (*Client, error) {
+func NewClient(cfg config.Kafka, retry config.Retry, tracer trace.Tracer, duration metric.Float64Histogram) (*Client, error) {
+	backoff := resilience.NewRetry(retry)
+	retries := retry.MaxAttempts - 1
 	client, err := kgo.NewClient(kgo.SeedBrokers(cfg.Brokers...), kgo.DialTimeout(cfg.Timeout),
-		kgo.RequiredAcks(kgo.AllISRAcks()), kgo.RecordRetries(0), kgo.RecordDeliveryTimeout(cfg.Timeout))
+		kgo.RequiredAcks(kgo.AllISRAcks()), kgo.RecordRetries(retries), kgo.UnknownTopicRetries(retries),
+		kgo.RequestRetries(retries), kgo.AllowIdempotentProduceCancellation(), kgo.RecordDeliveryTimeout(cfg.Timeout),
+		kgo.RetryBackoffFn(func(failures int) time.Duration { return backoff.Delay(max(0, failures-1)) }))
 	if err != nil {
 		return nil, fmt.Errorf("create Kafka producer: %w", err)
 	}
@@ -37,7 +44,15 @@ func (c *Client) Write(ctx context.Context, record *kgo.Record) error {
 	destination := attribute.String("messaging.destination.name", record.Topic)
 	ctx, span := c.tracer.Start(ctx, "publish "+record.Topic, trace.WithSpanKind(trace.SpanKindProducer), trace.WithAttributes(destination))
 	defer span.End()
-	headers := Headers{Record: record}
+	// The producer can still own the record when the caller's deadline expires.
+	message := *record
+	message.Key = bytes.Clone(record.Key)
+	message.Value = bytes.Clone(record.Value)
+	message.Headers = slices.Clone(record.Headers)
+	for i := range message.Headers {
+		message.Headers[i].Value = bytes.Clone(message.Headers[i].Value)
+	}
+	headers := Headers{Record: &message}
 	if headers.Get("traceparent") == "" {
 		propagation.TraceContext{}.Inject(ctx, headers)
 	}
@@ -45,7 +60,14 @@ func (c *Client) Write(ctx context.Context, record *kgo.Record) error {
 	writeCtx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
 	defer cancel()
 	start := time.Now()
-	err := c.client.ProduceSync(writeCtx, record).FirstErr()
+	done := make(chan error, 1)
+	c.client.Produce(writeCtx, &message, func(_ *kgo.Record, err error) { done <- err })
+	var err error
+	select {
+	case err = <-done:
+	case <-writeCtx.Done():
+		err = writeCtx.Err()
+	}
 	c.duration.Record(ctx, time.Since(start).Seconds(), metric.WithAttributes(destination))
 	if err != nil {
 		span.RecordError(err)

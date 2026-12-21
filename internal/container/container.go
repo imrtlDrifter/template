@@ -25,6 +25,7 @@ import (
 	finishhandler "github.com/imrtlDrifter/template/internal/handlers/v1/trip/finish"
 	gethandler "github.com/imrtlDrifter/template/internal/handlers/v1/trip/get"
 	positionshandler "github.com/imrtlDrifter/template/internal/handlers/v1/trip/positions"
+	"github.com/imrtlDrifter/template/internal/infra/cache"
 	"github.com/imrtlDrifter/template/internal/infra/kafka"
 	"github.com/imrtlDrifter/template/internal/infra/postgres"
 	"github.com/imrtlDrifter/template/internal/infra/postgres/transaction"
@@ -50,6 +51,7 @@ import (
 
 type Container struct {
 	db              *postgres.Database
+	tripCache       *cache.Cache
 	server          *server.Server
 	grpcServer      *server.GRPCServer
 	kafka           *kafka.Client
@@ -129,16 +131,23 @@ func New(ctx context.Context, cfg *config.Configuration) (*Container, error) {
 	if err != nil {
 		return nil, fmt.Errorf("register active trips: %w", err)
 	}
-	tripCreate := createservice.NewTripService(tripRepo, statusHistoryRepo, idempotencyRepo, txManager, repositoryErrors, metrics)
-	tripGet := getservice.NewTripService(tripRepo, repositoryErrors)
+	app.tripCache, err = cache.New(cfg.Cache, tripRepo.GetByID, app.metrics.Meter("trip-service"))
+	if err != nil {
+		return nil, fmt.Errorf("init trip cache: %w", err)
+	}
+	tripGet := getservice.NewTripService(app.tripCache, repositoryErrors)
 	tracer := app.tracing.Tracer(cfg.Telemetry.ServiceName)
 	messaging, err := app.initMessaging(cfg, tracer)
 	if err != nil {
 		return nil, err
 	}
 	app.feed = positionsservice.NewFeed()
-	events := kafka.NewTripEvents(app.kafka, log, messaging.EventsPublished, cfg.Kafka.EventsTopic)
-	tripFinish := finishservice.NewTripService(tripRepo, statusHistoryRepo, txManager, repositoryErrors, completionEvents{metrics: metrics, producer: events, feed: app.feed})
+	events := tripEvents{
+		metrics: metrics, positions: positionMetrics, feed: app.feed, cache: app.tripCache,
+		producer: kafka.NewTripEvents(app.kafka, log, messaging.EventsPublished, cfg.Kafka.EventsTopic),
+	}
+	tripCreate := createservice.NewTripService(tripRepo, statusHistoryRepo, idempotencyRepo, txManager, repositoryErrors, events)
+	tripFinish := finishservice.NewTripService(tripRepo, statusHistoryRepo, txManager, repositoryErrors, events)
 
 	inbox := postgresrepo.NewProcessedCommandsRepository(pool, cfg.PostgreSQL.QueryTimeout)
 	commands := createservice.NewCommandService(tripCreate, inbox)
@@ -148,7 +157,7 @@ func New(ctx context.Context, cfg *config.Configuration) (*Container, error) {
 		return nil, err
 	}
 	app.positions = positions.NewWorker(tripRepo, app.pushGateway, positionMetrics, log, tracer, cfg.Positions)
-	tripPositions := positionsservice.NewTripService(tripRepo, txManager, repositoryErrors, app.positions, positionMetrics, time.Now)
+	tripPositions := positionsservice.NewTripService(tripRepo, txManager, repositoryErrors, app.positions, events, time.Now)
 	services, err := service.NewService(tripCreate, tripGet, tripFinish, tripPositions)
 	if err != nil {
 		return nil, fmt.Errorf("init service: %w", err)

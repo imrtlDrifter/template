@@ -253,13 +253,13 @@ func (m *MockpositionEvents) EXPECT() *MockpositionEventsMockRecorder {
 }
 
 // PositionSaved mocks base method.
-func (m *MockpositionEvents) PositionSaved(ctx context.Context) {
+func (m *MockpositionEvents) PositionSaved(ctx context.Context, tripID uuid.UUID) {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "PositionSaved", ctx)
+	m.ctrl.Call(m, "PositionSaved", ctx, tripID)
 }
 
 // PositionSaved indicates an expected call of PositionSaved.
-func (mr *MockpositionEventsMockRecorder) PositionSaved(ctx any) *gomock.Call {
+func (mr *MockpositionEventsMockRecorder) PositionSaved(ctx, tripID any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PositionSaved", reflect.TypeOf((*MockpositionEvents)(nil).PositionSaved), ctx)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PositionSaved", reflect.TypeOf((*MockpositionEvents)(nil).PositionSaved), ctx, tripID)
 }

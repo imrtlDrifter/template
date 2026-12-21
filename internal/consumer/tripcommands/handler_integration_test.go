@@ -43,7 +43,7 @@ func TestCommandDelivery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	writer, err := kafka.NewClient(cfg, tracer, metrics.PublishDuration)
+	writer, err := kafka.NewClient(cfg, config.Retry{MaxAttempts: 3, Initial: 100 * time.Millisecond, Max: 2 * time.Second, Multiplier: 2, Jitter: .2}, tracer, metrics.PublishDuration)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,12 +218,12 @@ func checkDeadLetters(t *testing.T, ctx context.Context, cfg config.Kafka, broke
 			reason := headers.Get("dlq.reason")
 			reasons[reason]++
 			count++
-			if reason == "invalid_json" && string(record.Value) != string(broken.Value) {
+			if reason == invalidJSONReason && string(record.Value) != string(broken.Value) {
 				t.Fatal("invalid command payload changed in DLQ")
 			}
 		}
 	}
-	if reasons["invalid_json"] != 1 || reasons["processing_error"] != 1 {
+	if reasons[invalidJSONReason] != 1 || reasons["processing_error"] != 1 {
 		t.Fatalf("unexpected DLQ reasons: %v", reasons)
 	}
 }

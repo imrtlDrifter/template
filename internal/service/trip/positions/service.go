@@ -52,7 +52,7 @@ func (s *TripService) Create(ctx context.Context, position *models.TripPosition)
 	}
 
 	s.queue.Cancel(ctx, position.TripID)
-	s.events.PositionSaved(ctx)
+	s.events.PositionSaved(ctx, position.TripID)
 	return nil
 }
 
